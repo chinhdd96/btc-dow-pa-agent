@@ -107,7 +107,7 @@ def _propose(symbols: tuple[str, ...], context: dict, current: dict | None, summ
             "Review supplies alternative patches of one or two ops. "
             "If review evidence is insufficient, return insufficient_evidence and no variants."
         ),
-        "max_candidates": count,
+        "max_candidates": min(count, 2),
         "symbols": symbols, "timeframe": config.TIMEFRAME_MAIN, "market": summary,
         "portfolio": context, "current_spec": current, "catalog": catalog_for_prompt(),
         "allowed_evidence_refs": [
@@ -125,20 +125,27 @@ def _propose(symbols: tuple[str, ...], context: dict, current: dict | None, summ
             "variants": [{
                 "hypothesis": "string", "evidence_refs": [f"market:{symbols[0]}"],
                 "expected_effect": "measurable outcome",
-                "spec": _SPEC_EXAMPLE,
-                "ops": [{"action": "tune", "target": "filters", "index": 0, "value": 20}],
+                **({"ops": [{"action": "tune", "target": "filters", "index": 0, "value": 20}]}
+                   if current else {"spec": _SPEC_EXAMPLE}),
             }],
         },
     }
-    response = _llm_chat("You propose paper research candidates. Return one JSON object.", json.dumps(prompt),
-                         temperature=0.35, timeout=45)
-    if (not isinstance(response, dict) or not isinstance(response.get("variants"), list)
-            or not isinstance(response.get("insufficient_evidence"), bool)):
-        if current is None:
-            logger.warning("Portfolio genesis proposal unavailable or invalid; evaluating catalog baselines")
-            return []
-        raise RuntimeError("Portfolio candidate prompt failed or returned invalid JSON")
-    if current and response["insufficient_evidence"]:
+    system = "You propose paper research candidates. Return one compact JSON object without Markdown."
+    for attempt in range(2):
+        if attempt:
+            prompt["max_candidates"] = 1
+            prompt["repair"] = "Return exactly one complete variant in the shown JSON shape when sufficient. Keep text short."
+        response = _llm_chat(system, json.dumps(prompt, separators=(",", ":")),
+                             temperature=0.2 if attempt else 0.35, timeout=45,
+                             max_tokens=config.LLM_MAX_COMPLETION_TOKENS * (2 if attempt else 1))
+        if (isinstance(response, dict) and isinstance(response.get("variants"), list)
+                and isinstance(response.get("insufficient_evidence", False), bool)
+                and (current is not None or response["variants"])):
+            break
+        logger.warning("Portfolio proposal attempt %d returned no usable response envelope", attempt + 1)
+    else:
+        raise RuntimeError("Portfolio LLM proposal failed after two attempts; see LLM diagnostic logs")
+    if current and response.get("insufficient_evidence", False):
         logger.info("Portfolio proposal: insufficient review evidence")
         return []
     found = {}

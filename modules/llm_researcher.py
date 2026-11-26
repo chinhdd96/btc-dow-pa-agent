@@ -20,6 +20,7 @@ def _llm_chat(
     *,
     temperature: float = 0.5,
     timeout: int = 90,
+    max_tokens: int | None = None,
 ) -> dict | list | None:
     if not config.LLM_API_KEY:
         logger.info("LLM disabled: missing LLM_API_KEY")
@@ -36,15 +37,28 @@ def _llm_chat(
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
                 ],
-                "max_tokens": config.LLM_MAX_COMPLETION_TOKENS,
+                "max_tokens": max_tokens if max_tokens is not None else config.LLM_MAX_COMPLETION_TOKENS,
             },
             timeout=timeout,
         )
         r.raise_for_status()
-        content = r.json()["choices"][0]["message"]["content"]
+        choice = r.json()["choices"][0]
+        if choice.get("finish_reason") == "length":
+            logger.warning("LLM response truncated at completion token limit")
+            return None
+        content = choice["message"]["content"]
         return json.loads(content)
+    except requests.HTTPError as exc:
+        logger.warning("LLM HTTP request failed: status=%s", exc.response.status_code)
+        return None
+    except requests.Timeout:
+        logger.warning("LLM request timed out after %s seconds", timeout)
+        return None
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        logger.warning("LLM response could not be decoded: %s", type(exc).__name__)
+        return None
     except Exception as exc:
-        logger.warning("LLM call failed: %s", exc)
+        logger.warning("LLM call failed: %s", type(exc).__name__)
         return None
 
 

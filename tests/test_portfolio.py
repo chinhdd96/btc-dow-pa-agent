@@ -155,13 +155,21 @@ class PortfolioTests(unittest.TestCase):
         frame = pd.DataFrame({"open_time": stamps, "close": 100.0})
         metrics = {"trade_count": 2, "net_return_pct": -0.1, "profit_factor": 0.8, "score": -5}
         self.assertEqual(len(research._genesis_baselines()), 3)
-        with patch.object(research.MarketData, "frame", return_value=frame), patch.object(research, "_llm_chat", return_value=None):
+        with patch.object(research.MarketData, "frame", return_value=frame), patch.object(research, "_propose", return_value=[]):
             with patch.object(research, "prepared"), patch.object(research, "simulate", return_value=metrics):
                 selected, report = research.research(new_state(("AAA",), 1000), {"entries": [], "end_entry": 0, "markets": {}})
         self.assertIsNone(selected)
         self.assertEqual(report["decision"], "DEFER")
         self.assertEqual(report["evidence"]["holdout:challenger"], metrics)
         self.assertEqual(len(report["evidence"]["validation"]), 3)
+
+    def test_llm_proposal_repairs_invalid_response_before_evaluating(self):
+        valid = {"variants": [{"spec": research._SPEC_EXAMPLE}]}
+        with patch.object(research, "_llm_chat", side_effect=[None, valid]) as chat:
+            rows = research._propose(("AAA",), {"entries": []}, None, {})
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(chat.call_count, 2)
+        self.assertGreater(chat.call_args.kwargs["max_tokens"], config.LLM_MAX_COMPLETION_TOKENS)
 
     def test_telegram_status_runs_without_champion_once_per_boundary(self):
         state = new_state(("AAA", "BBB"), 1000)
