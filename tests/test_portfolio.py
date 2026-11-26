@@ -14,7 +14,7 @@ from modules import portfolio_research as research
 from modules import quant_data
 from modules.portfolio_engine import Portfolio, new_state
 from modules.portfolio_store import PortfolioStore, writer_lock
-from modules.portfolio_worker import _paper_tick
+from modules.portfolio_worker import _paper_tick, _portfolio_status
 from modules.paper_champion import interval_td
 from modules.strategy_spec import normalize_spec
 
@@ -155,13 +155,34 @@ class PortfolioTests(unittest.TestCase):
         frame = pd.DataFrame({"open_time": stamps, "close": 100.0})
         metrics = {"trade_count": 2, "net_return_pct": -0.1, "profit_factor": 0.8, "score": -5}
         self.assertEqual(len(research._genesis_baselines()), 3)
-        with patch.object(research.MarketData, "frame", return_value=frame), patch.object(research, "_propose", return_value=[]):
+        with patch.object(research.MarketData, "frame", return_value=frame), patch.object(research, "_llm_chat", return_value=None):
             with patch.object(research, "prepared"), patch.object(research, "simulate", return_value=metrics):
                 selected, report = research.research(new_state(("AAA",), 1000), {"entries": [], "end_entry": 0, "markets": {}})
         self.assertIsNone(selected)
         self.assertEqual(report["decision"], "DEFER")
         self.assertEqual(report["evidence"]["holdout:challenger"], metrics)
         self.assertEqual(len(report["evidence"]["validation"]), 3)
+
+    def test_telegram_status_runs_without_champion_once_per_boundary(self):
+        state = new_state(("AAA", "BBB"), 1000)
+        boundary = 3600
+        with patch.object(config, "CANDLE_CLOSE_GRACE_SECONDS", 5):
+            checked_at, message = _portfolio_status(state, boundary + 5, 900, researching=True)
+            self.assertEqual(checked_at, boundary)
+            self.assertIn("Chưa có Champion | Đang research", message)
+            self.assertIn("1000.00 USDT", message)
+            state["telegram_status_boundary"] = checked_at
+            self.assertIsNone(_portfolio_status(state, boundary + 904, 900, researching=False))
+            _, next_message = _portfolio_status(state, boundary + 905, 900, researching=False)
+            self.assertIn("Chờ research", next_message)
+
+    def test_telegram_status_counts_processed_markets(self):
+        state = new_state(("AAA", "BBB"), 1000)
+        state.update(champion=SPEC, version=1)
+        state["markets"]["AAA"]["last_candle"] = 2700 * 1000
+        with patch.object(config, "CANDLE_CLOSE_GRACE_SECONDS", 5):
+            _, message = _portfolio_status(state, 3605, 900, researching=False)
+        self.assertIn("Champion v1 | Nến đã xử lý: 1/2 cặp", message)
 
     def test_paper_tick_applies_simultaneous_opens_in_configured_order(self):
         state = new_state(("BBB", "AAA"), 1000)

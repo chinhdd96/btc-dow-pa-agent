@@ -178,6 +178,33 @@ def run() -> None:
             store.db.close()
 
 
+def _portfolio_status(state: dict, now: float, candle_seconds: int, researching: bool) -> tuple[int, str] | None:
+    status_seconds = 15 * 60
+    boundary = int(now - config.CANDLE_CLOSE_GRACE_SECONDS) // status_seconds * status_seconds
+    if boundary <= state.get("telegram_status_boundary", 0):
+        return None
+    markets = state["markets"]
+    open_count = sum(bool(m.get("position")) for m in markets.values())
+    if state["champion"]:
+        closed_at = boundary // candle_seconds * candle_seconds
+        candle_open_ms = (closed_at - candle_seconds) * 1000
+        processed = sum((m.get("last_candle") or 0) >= candle_open_ms for m in markets.values())
+        detail = f"Champion v{state['version']} | Nến đã xử lý: {processed}/{len(markets)} cặp"
+        if researching:
+            detail += " | Đang research"
+    elif researching:
+        detail = "Chưa có Champion | Đang research"
+    else:
+        reason = (state.get("last_genesis_attempt") or {}).get("reason")
+        detail = f"Chưa có Champion | Chờ research ({reason})" if reason else "Chưa có Champion | Chờ research"
+    stamp = pd.Timestamp(boundary, unit="s", tz="UTC").strftime("%Y-%m-%d %H:%M UTC")
+    message = (
+        f"PORTFOLIO PAPER | {stamp}\n{detail}\n"
+        f"Equity: {Portfolio(state).equity():.2f} USDT | Vị thế mở: {open_count} | Lượt vào: {state['entries']}"
+    )
+    return boundary, message
+
+
 def _run_loop(store: PortfolioStore, shutdown: threading.Event) -> None:
     step = interval_td()
     days = max(14, math.ceil(config.PAPER_WARMUP_BARS * step / pd.Timedelta(days=1)) + 5)
@@ -190,6 +217,9 @@ def _run_loop(store: PortfolioStore, shutdown: threading.Event) -> None:
     end_entry = 0
     retry_after = time.monotonic() + max(0, store.state.get("genesis_retry_at", 0) - time.time())
     backup_at = time.monotonic()
+    status_delivery: Future | None = None
+    status_boundary = 0
+    status_retry_at = 0.0
 
     def notify(message):
         logger.info("%s", message)
@@ -240,6 +270,18 @@ def _run_loop(store: PortfolioStore, shutdown: threading.Event) -> None:
                 end_entry = due
                 job = analyst.submit(research, deepcopy(store.state), store.review_context(due))
                 logger.info("Portfolio research started at entry %s", end_entry)
+            if status_delivery and status_delivery.done():
+                if status_delivery.result():
+                    store.save({**store.state, "telegram_status_boundary": status_boundary})
+                else:
+                    status_retry_at = time.monotonic() + 60
+                status_delivery = None
+            if (notifier.token and notifier.chat_id and status_delivery is None
+                    and time.monotonic() >= status_retry_at):
+                status = _portfolio_status(store.state, time.time(), int(step.total_seconds()), job is not None)
+                if status:
+                    status_boundary, message = status
+                    status_delivery = messenger.submit(notifier.send, message)
             if time.monotonic() >= backup_at:
                 try:
                     store.backup()

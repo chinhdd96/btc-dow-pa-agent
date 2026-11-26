@@ -134,6 +134,9 @@ def _propose(symbols: tuple[str, ...], context: dict, current: dict | None, summ
                          temperature=0.35, timeout=45)
     if (not isinstance(response, dict) or not isinstance(response.get("variants"), list)
             or not isinstance(response.get("insufficient_evidence"), bool)):
+        if current is None:
+            logger.warning("Portfolio genesis proposal unavailable or invalid; evaluating catalog baselines")
+            return []
         raise RuntimeError("Portfolio candidate prompt failed or returned invalid JSON")
     if current and response["insufficient_evidence"]:
         logger.info("Portfolio proposal: insufficient review evidence")
