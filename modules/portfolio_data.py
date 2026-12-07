@@ -50,10 +50,19 @@ class MarketData:
         self.raw[key] = result
         return result
 
+    def funding_history(self, symbol: str, days: int) -> pd.DataFrame:
+        return quant_data.fetch_funding_history(symbol, days)
+
+    def open_interest(self, symbol: str) -> pd.DataFrame | None:
+        """None lets enrich_derivatives_data fetch the recent OI history itself."""
+        return None
+
     def frame(self, symbol: str) -> pd.DataFrame:
         raw = self.candles(config.TIMEFRAME_MAIN, self.days, symbol)
-        funding_history = quant_data.fetch_funding_history(symbol, self.days if symbol not in self.funding else 2)
-        frame = quant_data.enrich_derivatives_data(raw, symbol, funding_history=funding_history)
+        funding_history = self.funding_history(symbol, self.days if symbol not in self.funding else 2)
+        frame = quant_data.enrich_derivatives_data(
+            raw, symbol, funding_history=funding_history, open_interest=self.open_interest(symbol),
+        )
         funding = self.funding.setdefault(symbol, {})
         funding.update(
             (ms(t.floor("min")), float(rate))

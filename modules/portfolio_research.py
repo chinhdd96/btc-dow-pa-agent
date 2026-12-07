@@ -19,10 +19,15 @@ from modules.portfolio_data import MarketData, ms
 from modules.portfolio_engine import Portfolio, new_state
 from modules.spec_backtest import _score, metrics_from_trades
 from modules.spec_evolution import cap_leverage
-from modules.strategy_spec import apply_ops, compile_signal, family_shape_ok, normalize_spec, spec_id
+from modules.strategy_spec import (
+    apply_ops, compile_signal, family_shape_ok, normalize_spec, short_conditions, spec_id,
+)
 
 logger = logging.getLogger(__name__)
-PROMPT_VERSION = "portfolio-v2"
+PROMPT_VERSION = "portfolio-v3"
+# Two proposal attempts with a 45 s timeout each, plus margin
+_LLM_ROUND_SECONDS = 120
+_FEEDBACK_ROWS = 6
 
 
 def _qualified(metrics: dict, minimum_trades: int) -> bool:
@@ -30,6 +35,60 @@ def _qualified(metrics: dict, minimum_trades: int) -> bool:
         metrics["trade_count"] >= minimum_trades and metrics["net_return_pct"] > 0
         and metrics["profit_factor"] > 1.05
     )
+
+
+def _trade_costs(trade: dict) -> float:
+    """Fees plus the slippage already embedded in both fill prices."""
+    slippage = config.SLIPPAGE_RATE * trade["qty"] * (trade["entry"] + trade["exit"])
+    return trade["entry_fee"] + trade["exit_fee"] + slippage
+
+
+def _cost_model() -> dict:
+    return {
+        "fee_rate_per_side": config.FEE_RATE,
+        "slippage_rate_per_side": config.SLIPPAGE_RATE,
+        "round_trip_pct_of_notional": round(200 * (config.FEE_RATE + config.SLIPPAGE_RATE), 4),
+        "margin_fraction_per_entry": config.MAX_MARGIN_FRACTION,
+        "note": (
+            "Every entry pays the round trip on notional (margin x leverage). Frequent small-target "
+            "trades on this timeframe lose to costs; prefer fewer entries whose target is several "
+            "times the round-trip cost (higher reward_r, wider atr_stop, trend/HTF filters)."
+        ),
+    }
+
+
+def _validation_row(candidate: dict, folds: list[dict], days: float) -> dict:
+    spec = candidate["spec"]
+    trades = sum(fold["trade_count"] for fold in folds)
+    row = {
+        **candidate, "id": spec_id(spec), "conditions": short_conditions(spec, max_len=200),
+        "folds": folds, "score": sum(fold["score"] for fold in folds) / len(folds),
+        "positive_folds": sum(fold["net_return_pct"] > 0 for fold in folds),
+        "trades": trades, "trades_per_day": round(trades / days, 2) if days > 0 else None,
+        "gross_pnl": round(sum(fold["gross_pnl"] for fold in folds), 2),
+        "costs": round(sum(fold["costs"] for fold in folds), 2),
+        "net_pnl": round(sum(fold["net_pnl"] for fold in folds), 2),
+    }
+    verdict = []
+    if trades < config.MIN_VALIDATION_TRADES:
+        verdict.append("too_few_trades")
+    if row["gross_pnl"] <= 0:
+        verdict.append("no_edge_before_costs")
+    elif row["net_pnl"] <= 0:
+        verdict.append("costs_exceed_edge")
+    if row["positive_folds"] < min(config.WF_MIN_POSITIVE_FOLDS, len(folds)):
+        verdict.append("unstable_across_folds")
+    row["verdict"] = verdict or ["qualified"]
+    return row
+
+
+def _feedback(row: dict) -> dict:
+    keys = ("id", "source", "conditions", "trades", "trades_per_day", "gross_pnl", "costs",
+            "net_pnl", "positive_folds", "score", "verdict")
+    item = {key: row.get(key) for key in keys}
+    if row.get("hypothesis"):
+        item["hypothesis"] = row["hypothesis"][:200]
+    return item
 
 
 def prepared(frame: pd.DataFrame, spec: dict) -> pd.DataFrame:
@@ -82,7 +141,10 @@ def simulate(frames: dict[str, pd.DataFrame], spec: dict, times: pd.DatetimeInde
         if market.get("position"):
             engine.close(symbol, ms(end) + duration_ms, "END", market["mark"])
     totals = metrics_from_trades(engine.closed)
-    result = {**totals, "max_drawdown_pct": 100 * drawdown}
+    net = sum(trade["pnl"] for trade in engine.closed)
+    costs = sum(_trade_costs(trade) for trade in engine.closed)
+    result = {**totals, "max_drawdown_pct": 100 * drawdown,
+              "net_pnl": net, "costs": costs, "gross_pnl": net + costs}
     if engine.closed:
         result["score"] = _score(result["net_return_pct"], drawdown, result["profit_factor"], len(engine.closed))
     by_symbol = {symbol: {"trades": 0, "pnl": 0.0} for symbol in symbols}
@@ -102,14 +164,21 @@ def _propose(symbols: tuple[str, ...], context: dict, current: dict | None, summ
             "Evaluate mechanisms across symbols and regimes and avoid relying on one coin. "
             "Reference supplied evidence IDs. Open entries are censored outcomes. "
             "Genesis supplies complete Specs even when there are no paper trades. "
-            "Provide distinct entry mechanisms. Use previous_genesis_validation to avoid repeating weak proposals. "
+            "Provide distinct entry mechanisms. "
+            "Candidates are judged after fees and slippage (see costs). "
+            "portfolio.this_run_failed_candidates and portfolio.previous_genesis_validation list candidates "
+            "that already failed validation, with gross_pnl, costs, net_pnl and verdict. Do not resubmit them "
+            "or near-copies; fix the failure: costs_exceed_edge -> fewer, larger trades (higher reward_r, "
+            "wider atr_stop, stricter trigger, trend or HTF filter); no_edge_before_costs -> a different "
+            "mechanism; too_few_trades -> a trigger that fires more often; unstable_across_folds -> a regime filter. "
             "The example Spec shows the exact condition format. Use only IDs from allowed_evidence_refs. "
             "Review supplies alternative patches of one or two ops. "
             "If review evidence is insufficient, return insufficient_evidence and no variants."
         ),
         "max_candidates": min(count, 2),
         "symbols": symbols, "timeframe": config.TIMEFRAME_MAIN, "market": summary,
-        "portfolio": context, "current_spec": current, "catalog": catalog_for_prompt(),
+        "portfolio": context, "current_spec": current, "costs": _cost_model(),
+        "catalog": catalog_for_prompt(),
         "allowed_evidence_refs": [
             *(f"market:{symbol}" for symbol in symbols),
             *(f"entry:{entry['entry_seq']}" for entry in context["entries"]),
@@ -253,22 +322,24 @@ def _genesis_baselines() -> list[dict]:
             for spec in profiles if family_shape_ok(spec)[0]]
 
 
-def research(state: dict, context: dict) -> tuple[dict | None, dict]:
+def research(
+    state: dict, context: dict, *, frames: dict[str, pd.DataFrame] | None = None, review: bool = True,
+) -> tuple[dict | None, dict]:
+    """frames: closed candles known at decision time (the replay passes a slice per moment)."""
     symbols = tuple(state["symbols"])
     current = state["champion"]
-    feed = MarketData(config.HISTORY_DAYS)
-    frames = {symbol: feed.frame(symbol) for symbol in symbols}
+    if frames is None:
+        feed = MarketData(config.HISTORY_DAYS)
+        frames = {symbol: feed.frame(symbol) for symbol in symbols}
     start = max(frame.open_time.iloc[0] for frame in frames.values())
     latest = min(frame.open_time.iloc[-1] for frame in frames.values())
     proposal_context = context
     if current is None and (prior := state.get("last_genesis_attempt")):
         rows = prior.get("evidence", {}).get("validation", [])
+        rows = sorted(rows, key=lambda row: row.get("score", -999), reverse=True)
         proposal_context = {
             **context,
-            "previous_genesis_validation": [
-                {key: row.get(key) for key in ("id", "hypothesis", "source", "positive_folds", "trades", "score")}
-                for row in rows[:config.FAMILY_GENESIS_DRAFTS]
-            ],
+            "previous_genesis_validation": [_feedback(row) for row in rows[:_FEEDBACK_ROWS]],
         }
     if context["entries"]:
         first_entry = min(item["entry_time"] for item in context["entries"])
@@ -295,37 +366,64 @@ def research(state: dict, context: dict) -> tuple[dict | None, dict]:
         }
         for symbol, frame in frames.items()
     }
-    candidates = _propose(symbols, proposal_context, current, summary)
-    if current is None:
-        candidates = list({spec_id(row["spec"]): row for row in _genesis_baselines() + candidates}.values())
-    if current:
-        current_id = spec_id(current)
-        candidates = [{"spec": current}] + [row for row in candidates if spec_id(row["spec"]) != current_id]
     deadline = time.monotonic() + config.RESEARCH_MAX_MINUTES * 60
-    validation_deadline = time.monotonic() + max(1, (deadline - time.monotonic()) * 0.7)
-    ranked = []
-    for candidate in candidates:
-        if ranked and time.monotonic() >= validation_deadline:
+    validation_deadline = time.monotonic() + config.RESEARCH_MAX_MINUTES * 60 * 0.7
+    validation_days = len(validation) * interval_td() / pd.Timedelta(days=1)
+    windows = np.array_split(np.arange(len(validation)), min(config.WF_FOLDS, len(validation)))
+    seeds = [{"spec": current}] if current else _genesis_baselines()
+    ranked: list[dict] = []
+    seen: set[str] = set()
+    rounds = 0
+    timed_out = False
+    finalist = current_row = None
+    for round_no in range(1, max(1, config.FAMILY_FEEDBACK_ROUNDS) + 1):
+        if round_no > 1 and time.monotonic() + _LLM_ROUND_SECONDS >= validation_deadline:
             break
-        spec = candidate["spec"]
+        failed = sorted((row for row in ranked if row["verdict"] != ["qualified"]),
+                        key=lambda row: row["score"], reverse=True)
+        round_context = ({**proposal_context, "this_run_failed_candidates": [_feedback(row) for row in failed[:_FEEDBACK_ROWS]]}
+                         if failed else proposal_context)
         try:
-            data = {symbol: prepared(frame, spec) for symbol, frame in frames.items()}
-            windows = np.array_split(np.arange(len(validation)), min(config.WF_FOLDS, len(validation)))
-            folds = [simulate(data, spec, validation[indices], validation_deadline) for indices in windows]
-        except TimeoutError:
-            if not ranked:
+            proposals = _propose(symbols, round_context, current, summary)
+        except RuntimeError:
+            if round_no == 1:
                 raise
+            logger.warning("Portfolio feedback round %d: LLM proposal failed, keeping earlier candidates", round_no)
             break
-        rank = sum(fold["score"] for fold in folds) / len(folds)
-        ranked.append({**candidate, "id": spec_id(spec), "folds": folds, "score": rank,
-                       "positive_folds": sum(fold["net_return_pct"] > 0 for fold in folds),
-                       "trades": sum(fold["trade_count"] for fold in folds)})
-    current_row = ranked[0] if current else None
-    qualified = [row for row in ranked if row["positive_folds"] >= min(config.WF_MIN_POSITIVE_FOLDS, len(row["folds"]))
-                 and row["trades"] >= config.MIN_VALIDATION_TRADES]
-    finalist = max(qualified or (ranked if current is None else []), key=lambda row: row["score"], default=None)
+        rounds = round_no
+        fresh = []
+        for candidate in seeds + proposals:
+            candidate_id = spec_id(candidate["spec"])
+            if candidate_id not in seen:
+                seen.add(candidate_id)
+                fresh.append(candidate)
+        seeds = []
+        if not fresh and round_no > 1:
+            break
+        for candidate in fresh:
+            if ranked and time.monotonic() >= validation_deadline:
+                timed_out = True
+                break
+            spec = candidate["spec"]
+            try:
+                data = {symbol: prepared(frame, spec) for symbol, frame in frames.items()}
+                folds = [simulate(data, spec, validation[indices], validation_deadline) for indices in windows]
+            except TimeoutError:
+                if not ranked:
+                    raise
+                timed_out = True
+                break
+            ranked.append(_validation_row(candidate, folds, validation_days))
+        current_row = ranked[0] if current else None
+        qualified = [row for row in ranked if row["verdict"] == ["qualified"]]
+        finalist = max(qualified, key=lambda row: row["score"], default=None)
+        improved = finalist is not None and (not current_row or finalist["score"] > current_row["score"])
+        logger.info("Portfolio feedback round %d: candidates=%d qualified=%d improved=%s",
+                    round_no, len(fresh), len(qualified), improved)
+        if improved or timed_out:
+            break
     selected = None
-    reason = "no_validation_improvement"
+    reason = "no_validation_qualified" if finalist is None else "no_validation_improvement"
     evidence = {
         "batch": context,
         "validation": [{key: value for key, value in row.items() if key != "spec"} for row in ranked],
@@ -343,9 +441,11 @@ def research(state: dict, context: dict) -> tuple[dict | None, dict]:
         spec = finalist["spec"]
         challenger = simulate({s: prepared(f, spec) for s, f in frames.items()}, spec, holdout, deadline)
         evidence["holdout:challenger"] = challenger
-        logger.info("Portfolio holdout spec=%s trades=%d (min=%d) return=%+.3f%% (min > 0) PF=%.3f (min > 1.05)",
+        logger.info("Portfolio holdout spec=%s trades=%d (min=%d) return=%+.3f%% (min > 0) PF=%.3f (min > 1.05) "
+                    "gross=%+.2f costs=%.2f",
                     finalist["id"], challenger["trade_count"], config.MIN_TEST_TRADES,
-                    challenger["net_return_pct"], challenger["profit_factor"])
+                    challenger["net_return_pct"], challenger["profit_factor"],
+                    challenger["gross_pnl"], challenger["costs"])
         incumbent = None
         if current:
             incumbent = simulate({s: prepared(f, current) for s, f in frames.items()}, current, holdout, deadline)
@@ -358,7 +458,7 @@ def research(state: dict, context: dict) -> tuple[dict | None, dict]:
     report = {
         "end_entry": context["end_entry"], "prompt_version": PROMPT_VERSION, "model": config.LLM_MODEL,
         "decision": "PROMOTE" if selected else ("KEEP" if current else "DEFER"), "reason": reason,
-        "candidate_id": spec_id(selected) if selected else None, "evidence": evidence,
+        "candidate_id": spec_id(selected) if selected else None, "evidence": evidence, "rounds": rounds,
         "validation_window": [str(validation[0]), str(validation[-1])],
         "holdout_window": [str(holdout[0]), str(holdout[-1])],
     }
@@ -366,5 +466,8 @@ def research(state: dict, context: dict) -> tuple[dict | None, dict]:
                 report["end_entry"], report["decision"], reason)
     if not selected and not current:
         return None, report
-    report["review"] = _review(report)
+    report["review"] = _review(report) if review else {
+        "status": "skipped", "summary": "", "insufficient_evidence": None,
+        "findings": [], "next_hypotheses": [],
+    }
     return selected, report

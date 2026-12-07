@@ -12,6 +12,13 @@ SYMBOLS = tuple(item.strip().upper() for item in os.getenv("SYMBOLS", "").split(
 REVIEW_EVERY_N_ENTRIES = int(os.getenv("REVIEW_EVERY_N_ENTRIES", "10"))
 PORTFOLIO_DATA_DIR = Path(os.getenv("PORTFOLIO_DATA_DIR", str(BASE_DIR / "generated" / "portfolio")))
 PORTFOLIO_INIT = os.getenv("PORTFOLIO_INIT", "false").strip().lower() in {"true", "yes", "1"}
+# One-time historical replay on an empty portfolio DB (0 = off). Runs on the server before live.
+PORTFOLIO_REPLAY_DAYS = int(os.getenv("PORTFOLIO_REPLAY_DAYS", "365"))
+# Simulated hours before a failed / deferred research is retried during the replay
+PORTFOLIO_REPLAY_RETRY_HOURS = float(os.getenv("PORTFOLIO_REPLAY_RETRY_HOURS", "24"))
+# Replay research may wait out LLM rate limits, so it gets a longer wall-clock budget
+PORTFOLIO_REPLAY_RESEARCH_MINUTES = float(os.getenv("PORTFOLIO_REPLAY_RESEARCH_MINUTES", "60"))
+PORTFOLIO_REPLAY_LLM_MAX_WAIT_SECONDS = float(os.getenv("PORTFOLIO_REPLAY_LLM_MAX_WAIT_SECONDS", "1800"))
 # Champion entry TF — 15m for faster paper signals; override via env if needed
 TIMEFRAME_MAIN = (os.getenv("TIMEFRAME_MAIN", "15m").strip() or "15m")
 TIMEFRAME_TREND = os.getenv("TIMEFRAME_TREND", "4h").strip() or "4h"
@@ -349,6 +356,8 @@ CANDLE_PROMPT_BARS_4H = int(os.getenv("CANDLE_PROMPT_BARS_4H", "0"))
 CANDLE_PROMPT_BARS_1H = int(os.getenv("CANDLE_PROMPT_BARS_1H", "24"))
 LLM_MAX_PROMPT_CHARS = int(os.getenv("LLM_MAX_PROMPT_CHARS", "11000"))
 LLM_MAX_COMPLETION_TOKENS = int(os.getenv("LLM_MAX_COMPLETION_TOKENS", "1800"))
+# On HTTP 429 wait (Retry-After) and retry, up to this many seconds per call
+LLM_RATE_LIMIT_MAX_WAIT_SECONDS = float(os.getenv("LLM_RATE_LIMIT_MAX_WAIT_SECONDS", "90"))
 
 # Backward-compatible aliases used by existing modules
 DEEPSEEK_API_KEY = LLM_API_KEY

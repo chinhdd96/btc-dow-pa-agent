@@ -16,7 +16,7 @@ from copy import deepcopy
 import pandas as pd
 
 import config
-from modules import quant_data
+from modules import portfolio_replay, quant_data
 from modules.notifier import Notifier
 from modules.paper_champion import entry_context, interval_td
 from modules.portfolio_data import MarketData, check_symbols, ms
@@ -173,9 +173,39 @@ def run() -> None:
         store = PortfolioStore(config.PORTFOLIO_DATA_DIR, config.SYMBOLS, create=config.PORTFOLIO_INIT)
         try:
             check_symbols(config.SYMBOLS)
+            if portfolio_replay.needs_replay(store.state):
+                portfolio_replay.run_replay(store, shutdown, Notifier())
+                if shutdown.is_set():
+                    return
             _run_loop(store, shutdown)
         finally:
             store.db.close()
+
+
+def _defer_message(report: dict, retry_minutes: float) -> str:
+    """Telegram summary of a genesis attempt that produced no Champion."""
+    evidence = report.get("evidence") or {}
+    rows = evidence.get("validation") or []
+    lines = [
+        f"PORTFOLIO GENESIS DEFER | {report.get('reason')}",
+        f"Ứng viên đã test: {len(rows)} | Vòng LLM: {report.get('rounds', 1)}",
+    ]
+    best = max(rows, key=lambda row: row.get("score", -999), default=None)
+    if best:
+        lines.append(
+            f"Tốt nhất (validation) {best.get('id')}: {best.get('trades')} lệnh "
+            f"({best.get('trades_per_day')}/ngày) | gộp {best.get('gross_pnl', 0):+.2f} | "
+            f"phí+trượt {best.get('costs', 0):.2f} | ròng {best.get('net_pnl', 0):+.2f} USDT | "
+            f"{','.join(best.get('verdict') or [])}"
+        )
+    if holdout := evidence.get("holdout:challenger"):
+        lines.append(
+            f"Holdout: {holdout['trade_count']} lệnh | return {holdout['net_return_pct']:+.2f}% | "
+            f"PF {holdout['profit_factor']:.2f} | gộp {holdout.get('gross_pnl', 0):+.2f} | "
+            f"phí+trượt {holdout.get('costs', 0):.2f} USDT"
+        )
+    lines.append(f"Thử lại sau {retry_minutes:.0f} phút")
+    return "\n".join(lines)
 
 
 def _portfolio_status(state: dict, now: float, candle_seconds: int, researching: bool) -> tuple[int, str] | None:
@@ -234,26 +264,15 @@ def _run_loop(store: PortfolioStore, shutdown: threading.Event) -> None:
             if job and job.done():
                 try:
                     selected, report = job.result()
-                    state = deepcopy(store.state)
                     if report["decision"] == "DEFER":
                         delay = config.RESEARCH_RETRY_MINUTES * 60
-                        state["last_genesis_attempt"] = report
-                        state["genesis_retry_at"] = time.time() + delay
-                        store.save(state)
+                        store.apply_research(end_entry, selected, report,
+                                             defer={"genesis_retry_at": time.time() + delay})
                         retry_after = time.monotonic() + delay
-                        logger.info("Portfolio genesis deferred: %s, retry in %s minutes",
-                                    report["reason"], config.RESEARCH_RETRY_MINUTES)
+                        notify(_defer_message(report, config.RESEARCH_RETRY_MINUTES))
                         job = None
                         continue
-                    if selected:
-                        state.pop("genesis_retry_at", None)
-                        state["version"] += 1
-                        state["champion"] = selected
-                        for market in state["markets"].values():
-                            market.pop("pending", None)
-                    report["champion_version"] = state["version"]
-                    report["applied_spec_id"] = spec_id(state["champion"])
-                    store.save(state, end_entry=end_entry, report=report)
+                    state = store.apply_research(end_entry, selected, report)
                     notify(f"Portfolio review #{end_entry} {report['decision']} | v{state['version']} | {report['reason']}")
                 except Exception:
                     logger.exception("Portfolio review #%s will retry", end_entry)

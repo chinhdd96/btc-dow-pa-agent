@@ -316,6 +316,7 @@ def enrich_derivatives_data(
     days: int = 730,
     *,
     funding_history: pd.DataFrame | None = None,
+    open_interest: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     symbol = symbol or config.SYMBOL
     x = candles.sort_values("open_time").copy()
@@ -346,7 +347,7 @@ def enrich_derivatives_data(
         x["funding_event_rate"] = np.nan
         x["funding_rate"] = np.nan
     try:
-        oi = fetch_open_interest_history(symbol)
+        oi = fetch_open_interest_history(symbol) if open_interest is None else open_interest
         if not oi.empty:
             x = pd.merge_asof(
                 x.sort_values("open_time"),

@@ -6,10 +6,12 @@ import json
 import os
 import sqlite3
 from contextlib import closing, contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 import config
 from modules.portfolio_engine import Portfolio, new_state
+from modules.strategy_spec import spec_id
 
 
 @contextmanager
@@ -78,12 +80,34 @@ class PortfolioStore:
                 self.db.execute("INSERT INTO reviews VALUES (?, ?)", (end_entry, json.dumps(report)))
         self.state = state
 
-    def next_review(self) -> int | None:
+    def review_boundary(self) -> int:
+        """Entry count that triggers the next review (0 = genesis is due)."""
         if self.state["champion"] is None:
             return 0
         current = self.db.execute("SELECT COALESCE(MAX(end_entry), 0) FROM reviews").fetchone()[0]
-        next_entry = current + config.REVIEW_EVERY_N_ENTRIES
-        return next_entry if self.state["entries"] >= next_entry else None
+        return current + config.REVIEW_EVERY_N_ENTRIES
+
+    def next_review(self) -> int | None:
+        boundary = self.review_boundary()
+        return boundary if self.state["entries"] >= boundary else None
+
+    def apply_research(self, end_entry: int, selected: dict | None, report: dict, *, defer: dict | None = None) -> dict:
+        """Persist one research result; a deferred genesis keeps its evidence for the next prompt."""
+        state = deepcopy(self.state)
+        if report["decision"] == "DEFER":
+            state.update(last_genesis_attempt=report, **(defer or {}))
+            self.save(state)
+            return state
+        if selected:
+            state.pop("genesis_retry_at", None)
+            state["version"] += 1
+            state["champion"] = selected
+            for market in state["markets"].values():
+                market.pop("pending", None)
+        report["champion_version"] = state["version"]
+        report["applied_spec_id"] = spec_id(state["champion"])
+        self.save(state, end_entry=end_entry, report=report)
+        return state
 
     def review_context(self, end_entry: int) -> dict:
         low = max(0, end_entry - config.REVIEW_EVERY_N_ENTRIES)

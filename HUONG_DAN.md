@@ -172,6 +172,23 @@ Trước cutover, tải snapshot của bot BTC cũ và xác nhận vị thế đ
 có DB, chuyển `PORTFOLIO_INIT=false`. Lần restart sau phải tải lại cùng ví, vị thế, Champion và bộ đếm.
 Nếu DB bị thiếu, agent dừng startup để có thể khôi phục đúng dữ liệu.
 
+### Replay 1 năm trước khi chạy live
+
+Khi DB portfolio còn trống (0 lượt vào, chưa có Champion), worker tự replay `PORTFOLIO_REPLAY_DAYS`
+(mặc định 365) ngày rồi mới chạy live. Không cần làm gì ở máy local:
+
+1. Tải lịch sử Binance Futures (15m + 1h/4h/1d + funding, thêm 180 ngày cho research) vào `/data/history/`.
+2. Chạy đúng engine ví chung + `research()` của live trên đồng hồ giả lập. Genesis và review mỗi
+   `REVIEW_EVERY_N_ENTRIES` lượt vào gọi LLM như live, chỉ thấy nến đã đóng tới thời điểm đó.
+   Bỏ lượt AI review tham khảo để tiết kiệm quota.
+3. Gặp HTTP 429 thì chờ theo `Retry-After`. Response LLM được cache ở `/data/llm_cache.sqlite3`.
+   Checkpoint sau mỗi tuần giả lập, nên restart sẽ chạy tiếp mà không gọi lại LLM.
+4. Bắt kịp hiện tại thì đánh dấu `replay.status=done` và chuyển sang vòng live trên cùng DB.
+
+Telegram báo khi bắt đầu, mỗi 30 ngày giả lập, mỗi lần promote Champion và khi xong.
+Genesis/research lỗi trong replay được thử lại sau `PORTFOLIO_REPLAY_RETRY_HOURS` (mặc định 24h giả lập).
+Đặt `PORTFOLIO_REPLAY_DAYS=0` để tắt. Open interest chỉ có ~21 ngày lịch sử nên `oi_change` trống trong replay.
+
 Worker tạo `portfolio.backup.sqlite3` bằng SQLite Backup API mỗi giờ. Tải một bản ra khỏi app trước
 khi redeploy hoặc rollback. Để restore, dừng worker, giữ lại DB hiện tại và các file WAL/SHM, sau đó
 đặt bản backup đã xác minh thành `portfolio.sqlite3` trong `/data` và bật lại worker. Dùng cùng danh

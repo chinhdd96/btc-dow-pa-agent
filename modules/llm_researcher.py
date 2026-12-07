@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import sqlite3
+import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +18,42 @@ import config
 logger = logging.getLogger(__name__)
 
 
+# Kind of the most recent failed call: rate_limit | http | timeout | decode | error | None
+last_failure: str | None = None
+_cache_path: Path | None = None
+
+
+def set_response_cache(path: Path | None) -> None:
+    """Reuse successful responses for identical requests (replay resume without new calls)."""
+    global _cache_path
+    _cache_path = path
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS llm_cache (key TEXT PRIMARY KEY, response TEXT NOT NULL)")
+
+
+def _cache_get(key: str) -> dict | list | None:
+    if _cache_path is None:
+        return None
+    with closing(sqlite3.connect(_cache_path)) as db:
+        row = db.execute("SELECT response FROM llm_cache WHERE key = ?", (key,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def _cache_put(key: str, value: dict | list) -> None:
+    if _cache_path is not None:
+        with closing(sqlite3.connect(_cache_path)) as db, db:
+            db.execute("INSERT OR REPLACE INTO llm_cache VALUES (?, ?)", (key, json.dumps(value)))
+
+
+def _retry_after(response: requests.Response) -> float:
+    try:
+        return max(1.0, float(response.headers.get("Retry-After", "")))
+    except ValueError:
+        return 30.0
+
+
 def _llm_chat(
     system: str,
     user: str,
@@ -22,42 +62,67 @@ def _llm_chat(
     timeout: int = 90,
     max_tokens: int | None = None,
 ) -> dict | list | None:
+    global last_failure
     if not config.LLM_API_KEY:
         logger.info("LLM disabled: missing LLM_API_KEY")
         return None
+    payload = {
+        "model": config.LLM_MODEL,
+        "temperature": temperature,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "max_tokens": max_tokens if max_tokens is not None else config.LLM_MAX_COMPLETION_TOKENS,
+    }
+    key = hashlib.sha256(
+        json.dumps([config.LLM_BASE_URL, payload], sort_keys=True).encode()
+    ).hexdigest()
+    if (cached := _cache_get(key)) is not None:
+        return cached
+    waited = 0.0
     try:
-        r = requests.post(
-            config.LLM_BASE_URL.rstrip("/") + "/chat/completions",
-            headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
-            json={
-                "model": config.LLM_MODEL,
-                "temperature": temperature,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "max_tokens": max_tokens if max_tokens is not None else config.LLM_MAX_COMPLETION_TOKENS,
-            },
-            timeout=timeout,
-        )
+        while True:
+            r = requests.post(
+                config.LLM_BASE_URL.rstrip("/") + "/chat/completions",
+                headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
+                json=payload,
+                timeout=timeout,
+            )
+            if r.status_code != 429:
+                break
+            delay = _retry_after(r)
+            if waited + delay > config.LLM_RATE_LIMIT_MAX_WAIT_SECONDS:
+                last_failure = "rate_limit"
+                logger.warning("LLM rate limited; Retry-After %.0fs exceeds the wait budget", delay)
+                return None
+            logger.info("LLM rate limited, waiting %.0fs", delay)
+            time.sleep(delay)
+            waited += delay
         r.raise_for_status()
         choice = r.json()["choices"][0]
         if choice.get("finish_reason") == "length":
+            last_failure = "decode"
             logger.warning("LLM response truncated at completion token limit")
             return None
-        content = choice["message"]["content"]
-        return json.loads(content)
+        content = json.loads(choice["message"]["content"])
+        _cache_put(key, content)
+        return content
     except requests.HTTPError as exc:
+        last_failure = "http"
         logger.warning("LLM HTTP request failed: status=%s", exc.response.status_code)
         return None
     except requests.Timeout:
+        last_failure = "timeout"
         logger.warning("LLM request timed out after %s seconds", timeout)
         return None
     except (KeyError, IndexError, TypeError, ValueError) as exc:
+        last_failure = "decode"
         logger.warning("LLM response could not be decoded: %s", type(exc).__name__)
         return None
     except Exception as exc:
+        last_failure = "error"
         logger.warning("LLM call failed: %s", type(exc).__name__)
         return None
 
