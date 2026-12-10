@@ -20,6 +20,9 @@ logger = logging.getLogger(__name__)
 
 # Kind of the most recent failed call: rate_limit | http | timeout | decode | error | None
 last_failure: str | None = None
+last_failure_detail: str = ""
+# Changes the cache key so a retry asks again instead of replaying a cached unusable answer
+cache_salt: str = ""
 _cache_path: Path | None = None
 
 
@@ -62,7 +65,6 @@ def _llm_chat(
     timeout: int = 90,
     max_tokens: int | None = None,
 ) -> dict | list | None:
-    global last_failure
     if not config.LLM_API_KEY:
         logger.info("LLM disabled: missing LLM_API_KEY")
         return None
@@ -77,7 +79,7 @@ def _llm_chat(
         "max_tokens": max_tokens if max_tokens is not None else config.LLM_MAX_COMPLETION_TOKENS,
     }
     key = hashlib.sha256(
-        json.dumps([config.LLM_BASE_URL, payload], sort_keys=True).encode()
+        json.dumps([config.LLM_BASE_URL, payload, cache_salt], sort_keys=True).encode()
     ).hexdigest()
     if (cached := _cache_get(key)) is not None:
         return cached
@@ -94,37 +96,34 @@ def _llm_chat(
                 break
             delay = _retry_after(r)
             if waited + delay > config.LLM_RATE_LIMIT_MAX_WAIT_SECONDS:
-                last_failure = "rate_limit"
-                logger.warning("LLM rate limited; Retry-After %.0fs exceeds the wait budget", delay)
-                return None
+                return _fail("rate_limit", f"HTTP 429, Retry-After {delay:.0f}s exceeds the wait budget")
             logger.info("LLM rate limited, waiting %.0fs", delay)
             time.sleep(delay)
             waited += delay
         r.raise_for_status()
         choice = r.json()["choices"][0]
         if choice.get("finish_reason") == "length":
-            last_failure = "decode"
-            logger.warning("LLM response truncated at completion token limit")
-            return None
+            return _fail("decode", f"response truncated at max_tokens={payload['max_tokens']}")
         content = json.loads(choice["message"]["content"])
         _cache_put(key, content)
         return content
     except requests.HTTPError as exc:
-        last_failure = "http"
-        logger.warning("LLM HTTP request failed: status=%s", exc.response.status_code)
-        return None
+        # Provider error bodies explain the rejection (model, quota, JSON validation); no secrets.
+        body = " ".join((exc.response.text or "").split())[:400]
+        return _fail("http", f"HTTP {exc.response.status_code}: {body}")
     except requests.Timeout:
-        last_failure = "timeout"
-        logger.warning("LLM request timed out after %s seconds", timeout)
-        return None
+        return _fail("timeout", f"timed out after {timeout}s")
     except (KeyError, IndexError, TypeError, ValueError) as exc:
-        last_failure = "decode"
-        logger.warning("LLM response could not be decoded: %s", type(exc).__name__)
-        return None
+        return _fail("decode", f"response could not be decoded: {type(exc).__name__}")
     except Exception as exc:
-        last_failure = "error"
-        logger.warning("LLM call failed: %s", type(exc).__name__)
-        return None
+        return _fail("error", f"call failed: {type(exc).__name__}")
+
+
+def _fail(kind: str, detail: str) -> None:
+    global last_failure, last_failure_detail
+    last_failure, last_failure_detail = kind, detail
+    logger.warning("LLM %s", detail)
+    return None
 
 
 def _load_research_context(max_chars: int = 2500) -> dict[str, str]:

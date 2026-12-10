@@ -25,7 +25,7 @@ from modules.paper_champion import entry_context, interval_td
 from modules.portfolio_data import ms
 from modules.portfolio_engine import Portfolio
 from modules.portfolio_history import HistoricalMarketData, HistoryStore, first_open_ms
-from modules.portfolio_research import prepared, research
+from modules.portfolio_research import ProposalError, prepared, research
 from modules.portfolio_store import PortfolioStore
 from modules.strategy_spec import compile_signal, diagnose_spec_entry, spec_id
 
@@ -37,16 +37,17 @@ WARMUP_BARS = 1500
 LISTING_BUFFER_DAYS = 30
 HISTORY_EXTRA_DAYS = 75
 RATE_LIMIT_PAUSE_SECONDS = 300
+LLM_RETRY_BASE_SECONDS = 300
+LLM_RETRY_MAX_SECONDS = 3600
 PROGRESS_EVERY_DAYS = 30
 
 
 def needs_replay(state: dict) -> bool:
+    """Replay an empty portfolio, resume a running one; a finished replay that never got a
+    Champion or an entry (e.g. the LLM was unavailable throughout) starts over."""
     if config.PORTFOLIO_REPLAY_DAYS <= 0:
         return False
-    status = (state.get("replay") or {}).get("status")
-    if status == "done":
-        return False
-    if status == "running":
+    if (state.get("replay") or {}).get("status") == "running":
         return True
     idle = not any(m.get("position") or m.get("pending") for m in state["markets"].values())
     return state["entries"] == 0 and state["champion"] is None and idle
@@ -132,9 +133,12 @@ class Replay:
     def start(self) -> None:
         self.notify(f"REPLAY: tải lịch sử {len(self.symbols)} cặp ({config.PORTFOLIO_REPLAY_DAYS} ngày) …")
         self.sync()
-        if (self.store.state.get("replay") or {}).get("status") == "running":
+        state = self.store.state
+        started = state["champion"] is not None or state["entries"] > 0
+        if (state.get("replay") or {}).get("status") == "running" and started:
             self.notify(f"REPLAY tiếp tục từ {_stamp(self.meta['cursor_ms'])}")
             return
+        # Nothing traded yet: (re)start from the beginning so no simulated time is lost.
         now = int(time.time() * 1000)
         youngest = max(first_open_ms(frame) for frame in self.frames.values())
         start = max(now - config.PORTFOLIO_REPLAY_DAYS * DAY, youngest + LISTING_BUFFER_DAYS * DAY)
@@ -225,21 +229,37 @@ class Replay:
         context = self.store.review_context(due)
         view = frames_at(self.frames, cursor)
         retry_at = cursor + int(config.PORTFOLIO_REPLAY_RETRY_HOURS * 3600_000)
+        failures = 0
         while not self.shutdown.is_set():
             llm_researcher.last_failure = None
+            llm_researcher.cache_salt = f"retry{failures}" if failures else ""
             try:
                 selected, report = research(deepcopy(self.store.state), context, frames=view, review=False)
                 break
+            except ProposalError:
+                # The LLM is the problem, not this moment in history: wait in real time and ask
+                # again at the same simulated time instead of skipping a day of the replay.
+                failures += 1
+                kind = llm_researcher.last_failure
+                pause = RATE_LIMIT_PAUSE_SECONDS if kind == "rate_limit" else min(
+                    LLM_RETRY_MAX_SECONDS, LLM_RETRY_BASE_SECONDS * 2 ** min(failures - 1, 4))
+                detail = llm_researcher.last_failure_detail if kind else "JSON không đúng định dạng (thiếu variants)"
+                logger.warning("Replay research at %s: LLM failure #%d (%s); retry in %ss",
+                               _stamp(cursor), failures, detail, pause)
+                if failures in (1, 3) or failures % 10 == 0:
+                    self.notify(f"REPLAY {_stamp(cursor)}: AI lỗi lần {failures} — {kind or 'envelope'}: "
+                                f"{detail[:300]}\nĐứng yên chờ {pause // 60} phút rồi thử lại")
+                self.shutdown.wait(pause)
             except Exception:  # noqa: BLE001
-                if llm_researcher.last_failure == "rate_limit":
-                    logger.warning("Replay research hit the LLM rate limit; pausing %ss", RATE_LIMIT_PAUSE_SECONDS)
-                    self.shutdown.wait(RATE_LIMIT_PAUSE_SECONDS)
-                    continue
                 logger.exception("Replay research at %s failed; retrying in simulated time", _stamp(cursor))
                 self.save_meta(retry_at_ms=retry_at)
                 return
+            finally:
+                llm_researcher.cache_salt = ""
         else:
             return
+        if failures:
+            self.notify(f"REPLAY {_stamp(cursor)}: AI hoạt động lại sau {failures} lần lỗi")
         report["replay_time"] = _stamp(cursor)
         if report["decision"] == "DEFER":
             self.store.apply_research(due, None, report, defer={"replay": {**self.meta, "retry_at_ms": retry_at}})

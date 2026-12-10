@@ -30,6 +30,10 @@ _LLM_ROUND_SECONDS = 120
 _FEEDBACK_ROWS = 6
 
 
+class ProposalError(RuntimeError):
+    """The LLM produced no usable candidate envelope (transport failure or wrong shape)."""
+
+
 def _qualified(metrics: dict, minimum_trades: int) -> bool:
     return (
         metrics["trade_count"] >= minimum_trades and metrics["net_return_pct"] > 0
@@ -211,9 +215,10 @@ def _propose(symbols: tuple[str, ...], context: dict, current: dict | None, summ
                 and isinstance(response.get("insufficient_evidence", False), bool)
                 and (current is not None or response["variants"])):
             break
-        logger.warning("Portfolio proposal attempt %d returned no usable response envelope", attempt + 1)
+        logger.warning("Portfolio proposal attempt %d returned no usable response envelope (%s)", attempt + 1,
+                       "valid JSON without variants" if isinstance(response, dict) else "no response")
     else:
-        raise RuntimeError("Portfolio LLM proposal failed after two attempts; see LLM diagnostic logs")
+        raise ProposalError("Portfolio LLM proposal failed after two attempts; see LLM diagnostic logs")
     if current and response.get("insufficient_evidence", False):
         logger.info("Portfolio proposal: insufficient review evidence")
         return []

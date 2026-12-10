@@ -13,6 +13,7 @@ import config
 from modules import llm_researcher, portfolio_replay, quant_data
 from modules.paper_champion import interval_td
 from modules.portfolio_history import HistoryStore, intervals
+from modules.portfolio_research import ProposalError
 from modules.portfolio_store import PortfolioStore
 from modules.strategy_spec import normalize_spec
 
@@ -133,9 +134,66 @@ class ReplayTests(unittest.TestCase):
             self.assertFalse(portfolio_replay.needs_replay({**empty, "entries": 3}))
             self.assertFalse(portfolio_replay.needs_replay({**empty, "champion": SPEC}))
             self.assertTrue(portfolio_replay.needs_replay({**empty, "entries": 3, "replay": {"status": "running"}}))
-            self.assertFalse(portfolio_replay.needs_replay({**empty, "replay": {"status": "done"}}))
+            self.assertFalse(portfolio_replay.needs_replay({**empty, "champion": SPEC, "replay": {"status": "done"}}))
+            # A replay that ended without ever trading starts over
+            self.assertTrue(portfolio_replay.needs_replay({**empty, "replay": {"status": "done"}}))
         with patch.object(config, "PORTFOLIO_REPLAY_DAYS", 0):
             self.assertFalse(portfolio_replay.needs_replay(empty))
+
+
+    def test_llm_failure_waits_at_the_same_simulated_time(self):
+        with tempfile.TemporaryDirectory() as folder:
+            write_history(Path(folder))
+            store_ref = [None]
+            fake = FakeResearch(store_ref)
+            outcomes = iter([ProposalError("down"), ProposalError("down")])
+            salts = []
+
+            def flaky(state, context, **kwargs):
+                salts.append(llm_researcher.cache_salt)
+                if (error := next(outcomes, None)) is not None:
+                    llm_researcher.last_failure, llm_researcher.last_failure_detail = "http", "HTTP 400: json_validate_failed"
+                    fake.calls.append((store_ref[0].state["replay"]["cursor_ms"], None, None, None))
+                    raise error
+                return fake(state, context, **kwargs)
+
+            notifier = Mock()
+            with patch.object(config, "PORTFOLIO_REPLAY_DAYS", 1000), patch.object(config, "REVIEW_EVERY_N_ENTRIES", 10), \
+                    patch.object(HistoryStore, "sync"), patch.object(portfolio_replay, "research", flaky), \
+                    patch.object(portfolio_replay, "LLM_RETRY_BASE_SECONDS", 0):
+                store = PortfolioStore(Path(folder), SYMBOLS, create=True)
+                store_ref[0] = store
+                try:
+                    portfolio_replay.run_replay(store, threading.Event(), notifier)
+                    start = store.state["replay"]["start_ms"]
+                    champion = store.state["champion"]
+                finally:
+                    store.db.close()
+        self.assertEqual([call[0] for call in fake.calls[:3]], [start, start, start])
+        self.assertEqual(champion, SPEC)
+        self.assertEqual(salts[:3], ["", "retry1", "retry2"])
+        sent = " ".join(str(call.args[0]) for call in notifier.send.call_args_list)
+        self.assertIn("AI lỗi lần 1", sent)
+        self.assertIn("json_validate_failed", sent)
+        self.assertIn("AI hoạt động lại sau 2 lần lỗi", sent)
+
+    def test_unfinished_replay_without_trades_restarts_from_the_beginning(self):
+        with tempfile.TemporaryDirectory() as folder:
+            write_history(Path(folder))
+            with patch.object(config, "PORTFOLIO_REPLAY_DAYS", 1000):
+                store = PortfolioStore(Path(folder), SYMBOLS, create=True)
+                try:
+                    store.save({**store.state, "replay": {"status": "running", "start_ms": 1, "cursor_ms": 999,
+                                                          "retry_at_ms": 5000}})
+                    replay = portfolio_replay.Replay(store, threading.Event(), Mock())
+                    with patch.object(HistoryStore, "sync"):
+                        replay.start()
+                    meta = store.state["replay"]
+                finally:
+                    store.db.close()
+        self.assertEqual(meta["cursor_ms"], meta["start_ms"])
+        self.assertGreater(meta["start_ms"], 999)
+        self.assertIsNone(meta["retry_at_ms"])
 
 
 class HistoryTests(unittest.TestCase):
